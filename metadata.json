@@ -1,0 +1,6 @@
+{
+  "name": "TRUSTLENS AI",
+  "description": "AI-powered digital scam detection, investigation, and protection platform. Think Before You Trust.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
