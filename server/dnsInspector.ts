@@ -2,34 +2,93 @@ import dns from 'node:dns/promises';
 import net from 'node:net';
 import tls from 'node:tls';
 
-export function isPrivateOrReservedIp(ip: string): boolean {
-  if (!ip) return true;
-  const clean = ip.toLowerCase().trim();
-  if (
-    clean === 'localhost' ||
-    clean === '::1' ||
-    clean === '0.0.0.0' ||
-    clean.startsWith('127.') ||
-    clean.startsWith('10.') ||
-    clean.startsWith('192.168.') ||
-    clean.startsWith('169.254.') ||
-    clean.startsWith('fc') ||
-    clean.startsWith('fd') ||
-    clean.startsWith('fe80:')
-  ) {
+function isPrivateIpv4(clean: string): boolean {
+  const parts = clean.split('.').map(Number);
+  if (parts.length !== 4 || parts.some((n) => Number.isNaN(n) || n < 0 || n > 255)) {
     return true;
   }
-  if (clean.startsWith('172.')) {
-    const second = Number(clean.split('.')[1]);
-    if (second >= 16 && second <= 31) return true;
-  }
+  const [a, b] = parts;
+  if (a === 0) return true; // 0.0.0.0/8
+  if (a === 10) return true; // 10.0.0.0/8
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT
+  if (a === 127) return true; // 127.0.0.0/8 loopback
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local / cloud metadata
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
+  if (a === 192 && b === 0 && parts[2] === 0) return true; // 192.0.0.0/24
+  if (a === 192 && b === 0 && parts[2] === 2) return true; // TEST-NET-1
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16
+  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 benchmarking
+  if (a === 198 && b === 51 && parts[2] === 100) return true; // TEST-NET-2
+  if (a === 203 && b === 0 && parts[2] === 113) return true; // TEST-NET-3
+  if (a >= 224) return true; // 224.0.0.0/4 multicast & 240.0.0.0/4 reserved
   return false;
 }
 
+export function isPrivateOrReservedIp(ip: string): boolean {
+  if (!ip) return true;
+  const clean = ip.toLowerCase().trim().replace(/^\[|\]$/g, '');
+  if (!clean || clean === 'localhost') return true;
+
+  if (net.isIPv4(clean)) {
+    return isPrivateIpv4(clean);
+  }
+
+  if (net.isIPv6(clean)) {
+    // Handle IPv4-mapped IPv6 dotted form (e.g. ::ffff:127.0.0.1)
+    if (clean.startsWith('::ffff:')) {
+      const mapped = clean.slice('::ffff:'.length);
+      if (net.isIPv4(mapped)) {
+        return isPrivateIpv4(mapped);
+      }
+      // Handle hex form (e.g. ::ffff:7f00:0001)
+      const hexMatch = mapped.match(/^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+      if (hexMatch) {
+        const hi = parseInt(hexMatch[1], 16);
+        const lo = parseInt(hexMatch[2], 16);
+        const reconstructed = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+        return isPrivateIpv4(reconstructed);
+      }
+      return true;
+    }
+
+    if (
+      clean === '::' ||
+      clean === '::1' ||
+      clean === '0:0:0:0:0:0:0:1' ||
+      clean === '0:0:0:0:0:0:0:0' ||
+      clean.startsWith('fc') ||
+      clean.startsWith('fd') ||
+      /^fe[89ab]/.test(clean) || // fe80::/10 link-local
+      clean.startsWith('ff') || // ff00::/8 multicast
+      clean.startsWith('2001:db8:') // documentation
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  return true;
+}
+
+const BLOCKED_HOSTNAMES = new Set([
+  'localhost',
+  'localhost.localdomain',
+  'metadata',
+  'metadata.google.internal',
+  'instance-data',
+]);
+
 export function isSafePublicHostname(hostname: string): boolean {
-  const host = hostname.toLowerCase().trim();
+  const host = hostname.toLowerCase().trim().replace(/\.+$/, '');
   if (!host || host.length > 253) return false;
-  if (host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')) {
+  if (
+    BLOCKED_HOSTNAMES.has(host) ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.localdomain') ||
+    host.endsWith('.arpa')
+  ) {
     return false;
   }
   if (net.isIP(host)) {
@@ -155,7 +214,30 @@ export async function inspectTlsCertificate(
       error: 'TLS inspection skipped for non-public or IP host.',
     };
   }
-  if (resolvedIp && isPrivateOrReservedIp(resolvedIp)) {
+
+  let targetIp = resolvedIp;
+  if (!targetIp) {
+    try {
+      const lookup = await withTimeout(dns.lookup(hostname, { all: true }), 3000);
+      const safe = lookup.find((entry) => !isPrivateOrReservedIp(entry.address));
+      if (!safe) {
+        return {
+          checked: false,
+          valid: false,
+          error: 'Blocked or unresolved public IP for TLS inspection.',
+        };
+      }
+      targetIp = safe.address;
+    } catch {
+      return {
+        checked: false,
+        valid: false,
+        error: 'Unable to resolve safe public IP for TLS inspection.',
+      };
+    }
+  }
+
+  if (isPrivateOrReservedIp(targetIp)) {
     return {
       checked: false,
       valid: false,
@@ -166,7 +248,7 @@ export async function inspectTlsCertificate(
   return new Promise((resolve) => {
     const socket = tls.connect(
       {
-        host: resolvedIp || hostname,
+        host: targetIp,
         port: 443,
         servername: hostname,
         rejectUnauthorized: false,

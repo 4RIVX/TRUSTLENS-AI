@@ -91,11 +91,30 @@ function extractFriendlyGeminiError(err: unknown): string {
   return raw;
 }
 
+function withApiTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(
+      () => reject(new Error(`AI service timed out after ${Math.round(ms / 1000)}s.`)),
+      ms
+    );
+    promise
+      .then((val) => {
+        clearTimeout(timer);
+        resolve(val);
+      })
+      .catch((err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+  });
+}
+
 async function withGeminiRetry<T>(fn: () => Promise<T>, maxAttempts = 3): Promise<T> {
+  const timeoutMs = Number(process.env.GEMINI_TIMEOUT_MS || 25_000);
   let lastError: unknown;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
-      return await fn();
+      return await withApiTimeout(fn(), timeoutMs);
     } catch (err) {
       lastError = err;
       const msg = err instanceof Error ? err.message : String(err);
@@ -104,7 +123,8 @@ async function withGeminiRetry<T>(fn: () => Promise<T>, maxAttempts = 3): Promis
         msg.includes('UNAVAILABLE') ||
         msg.includes('429') ||
         msg.includes('high demand') ||
-        msg.includes('ECONNRESET');
+        msg.includes('ECONNRESET') ||
+        msg.includes('timed out');
       if (!isTransient || attempt === maxAttempts) {
         throw new Error(extractFriendlyGeminiError(err));
       }
@@ -112,6 +132,132 @@ async function withGeminiRetry<T>(fn: () => Promise<T>, maxAttempts = 3): Promis
     }
   }
   throw new Error(extractFriendlyGeminiError(lastError));
+}
+
+export function parseGeminiJsonResponse(rawText: string): Partial<GeminiAnalysisOutput> {
+  const trimmed = rawText.trim();
+  if (!trimmed) {
+    throw new Error('AI service returned an empty analysis response.');
+  }
+  const stripped = trimmed
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+
+  try {
+    const parsed = JSON.parse(stripped);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('AI response JSON root is not an object.');
+    }
+    return parsed as Partial<GeminiAnalysisOutput>;
+  } catch {
+    const firstBrace = stripped.indexOf('{');
+    const lastBrace = stripped.lastIndexOf('}');
+    if (firstBrace !== -1 && lastBrace > firstBrace) {
+      try {
+        const candidate = JSON.parse(stripped.slice(firstBrace, lastBrace + 1));
+        if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
+          return candidate as Partial<GeminiAnalysisOutput>;
+        }
+      } catch {
+        // fall through to controlled error
+      }
+    }
+    throw new Error('AI service returned an unreadable response structure. Please retry.');
+  }
+}
+
+export function normalizeGeminiAnalysisOutput(
+  parsed: Partial<GeminiAnalysisOutput>
+): GeminiAnalysisOutput {
+  const validVerdicts = new Set([
+    'likely_scam',
+    'suspicious',
+    'likely_safe',
+    'insufficient_evidence',
+  ]);
+  const validLevels = new Set(['low', 'medium', 'high', 'critical', 'unknown']);
+  const validConfidence = new Set(['low', 'medium', 'high']);
+
+  const numericScore = Number(parsed.risk_score ?? 0);
+  const score = Number.isFinite(numericScore)
+    ? Math.max(0, Math.min(100, Math.round(numericScore)))
+    : 0;
+
+  return {
+    verdict: validVerdicts.has(parsed.verdict as string)
+      ? (parsed.verdict as VerdictType)
+      : 'insufficient_evidence',
+    risk_score: score,
+    risk_level: validLevels.has(parsed.risk_level as string)
+      ? (parsed.risk_level as RiskLevel)
+      : 'unknown',
+    confidence: validConfidence.has(parsed.confidence as string)
+      ? (parsed.confidence as ConfidenceLevel)
+      : 'medium',
+    summary:
+      typeof parsed.summary === 'string' && parsed.summary.trim()
+        ? parsed.summary.trim()
+        : 'Analysis completed based on available submission evidence.',
+    scam_category:
+      typeof parsed.scam_category === 'string' && parsed.scam_category.trim()
+        ? parsed.scam_category.trim()
+        : 'Unclassified',
+    attacker_objective:
+      typeof parsed.attacker_objective === 'string' && parsed.attacker_objective.trim()
+        ? parsed.attacker_objective.trim()
+        : 'Unclear from available evidence',
+    red_flags: Array.isArray(parsed.red_flags)
+      ? parsed.red_flags.map((rf) => ({
+          title: String(rf?.title || 'Indicator'),
+          evidence: String(rf?.evidence || ''),
+          explanation: String(rf?.explanation || ''),
+          severity: ['low', 'medium', 'high', 'critical'].includes(
+            String(rf?.severity)
+          )
+            ? (rf.severity as RedFlag['severity'])
+            : 'medium',
+          source: 'ai_inference' as const,
+        }))
+      : [],
+    social_engineering: Array.isArray(parsed.social_engineering)
+      ? parsed.social_engineering.map((se) => ({
+          technique: String(se?.technique || 'Persuasion Cue'),
+          description: String(se?.description || ''),
+          evidence: String(se?.evidence || ''),
+        }))
+      : [],
+    indicators: {
+      urls: Array.isArray(parsed.indicators?.urls) ? parsed.indicators.urls.map(String) : [],
+      domains: Array.isArray(parsed.indicators?.domains)
+        ? parsed.indicators.domains.map(String)
+        : [],
+      emails: Array.isArray(parsed.indicators?.emails)
+        ? parsed.indicators.emails.map(String)
+        : [],
+      phone_numbers: Array.isArray(parsed.indicators?.phone_numbers)
+        ? parsed.indicators.phone_numbers.map(String)
+        : [],
+      upi_ids: Array.isArray(parsed.indicators?.upi_ids)
+        ? parsed.indicators.upi_ids.map(String)
+        : [],
+      keywords: Array.isArray(parsed.indicators?.keywords)
+        ? parsed.indicators.keywords.map(String)
+        : [],
+    },
+    recommended_actions: Array.isArray(parsed.recommended_actions)
+      ? parsed.recommended_actions.map(String)
+      : [],
+    things_to_avoid: Array.isArray(parsed.things_to_avoid)
+      ? parsed.things_to_avoid.map(String)
+      : [],
+    verification_steps: Array.isArray(parsed.verification_steps)
+      ? parsed.verification_steps.map(String)
+      : [],
+    limitations: Array.isArray(parsed.limitations)
+      ? parsed.limitations.map(String)
+      : [],
+  };
 }
 
 export async function analyzeSubmissionWithGemini(params: {
@@ -247,89 +393,8 @@ Provide a thorough, evidence-backed JSON investigation report. If an image, scre
     },
   }));
 
-  const rawText = (response.text ?? '{}').trim();
-  const parsed = JSON.parse(rawText) as Partial<GeminiAnalysisOutput>;
-
-  const validVerdicts = new Set([
-    'likely_scam',
-    'suspicious',
-    'likely_safe',
-    'insufficient_evidence',
-  ]);
-  const validLevels = new Set(['low', 'medium', 'high', 'critical', 'unknown']);
-  const validConfidence = new Set(['low', 'medium', 'high']);
-
-  const score = Math.max(
-    0,
-    Math.min(100, Math.round(Number(parsed.risk_score ?? 0)))
-  );
-
-  const normalized: GeminiAnalysisOutput = {
-    verdict: validVerdicts.has(parsed.verdict as string)
-      ? (parsed.verdict as VerdictType)
-      : 'insufficient_evidence',
-    risk_score: score,
-    risk_level: validLevels.has(parsed.risk_level as string)
-      ? (parsed.risk_level as RiskLevel)
-      : 'unknown',
-    confidence: validConfidence.has(parsed.confidence as string)
-      ? (parsed.confidence as ConfidenceLevel)
-      : 'medium',
-    summary:
-      parsed.summary ||
-      'Analysis completed based on available submission evidence.',
-    scam_category: parsed.scam_category || 'Unclassified',
-    attacker_objective:
-      parsed.attacker_objective || 'Unclear from available evidence',
-    red_flags: Array.isArray(parsed.red_flags)
-      ? parsed.red_flags.map((rf) => ({
-          title: String(rf?.title || 'Indicator'),
-          evidence: String(rf?.evidence || ''),
-          explanation: String(rf?.explanation || ''),
-          severity: ['low', 'medium', 'high', 'critical'].includes(
-            String(rf?.severity)
-          )
-            ? (rf.severity as RedFlag['severity'])
-            : 'medium',
-          source: 'ai_inference' as const,
-        }))
-      : [],
-    social_engineering: Array.isArray(parsed.social_engineering)
-      ? parsed.social_engineering.map((se) => ({
-          technique: String(se?.technique || 'Persuasion Cue'),
-          description: String(se?.description || ''),
-          evidence: String(se?.evidence || ''),
-        }))
-      : [],
-    indicators: {
-      urls: Array.isArray(parsed.indicators?.urls) ? parsed.indicators.urls : [],
-      domains: Array.isArray(parsed.indicators?.domains)
-        ? parsed.indicators.domains
-        : [],
-      emails: Array.isArray(parsed.indicators?.emails)
-        ? parsed.indicators.emails
-        : [],
-      phone_numbers: Array.isArray(parsed.indicators?.phone_numbers)
-        ? parsed.indicators.phone_numbers
-        : [],
-      upi_ids: Array.isArray(parsed.indicators?.upi_ids)
-        ? parsed.indicators.upi_ids
-        : [],
-      keywords: Array.isArray(parsed.indicators?.keywords)
-        ? parsed.indicators.keywords
-        : [],
-    },
-    recommended_actions: Array.isArray(parsed.recommended_actions)
-      ? parsed.recommended_actions
-      : [],
-    things_to_avoid: Array.isArray(parsed.things_to_avoid)
-      ? parsed.things_to_avoid
-      : [],
-    verification_steps: Array.isArray(parsed.verification_steps)
-      ? parsed.verification_steps
-      : [],
-    limitations: Array.isArray(parsed.limitations) ? parsed.limitations : [],
-  };
+  const parsed = parseGeminiJsonResponse(response.text ?? '');
+  const normalized = normalizeGeminiAnalysisOutput(parsed);
 
   return { result: normalized, modelUsed: model };
 }

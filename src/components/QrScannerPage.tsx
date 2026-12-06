@@ -56,9 +56,22 @@ export function QrScannerPage({
 
   const decodeImageFile = (file: File) => {
     setErrorMsg(null);
+    if (file.size > 8 * 1024 * 1024) {
+      setErrorMsg('QR image exceeds 8 MB limit. Please upload a smaller PNG, JPG, or WEBP file.');
+      return;
+    }
+    if (fileInputRef.current) {
+      fileInputRef.current.value = '';
+    }
     const reader = new FileReader();
+    reader.onerror = () => {
+      setErrorMsg('Could not read the selected file. Please choose a valid image.');
+    };
     reader.onload = () => {
       const img = new Image();
+      img.onerror = () => {
+        setErrorMsg('Unsupported or corrupted image file. Upload a valid PNG, JPG, or WEBP QR screenshot.');
+      };
       img.onload = () => {
         const canvas = document.createElement('canvas');
         canvas.width = img.width;

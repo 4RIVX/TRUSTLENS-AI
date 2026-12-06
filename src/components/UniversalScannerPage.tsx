@@ -359,7 +359,10 @@ export function UniversalScannerPage({
                 </div>
                 <button
                   type="button"
-                  onClick={() => setFile(null)}
+                  onClick={() => {
+                    setFile(null);
+                    if (fileInputRef.current) fileInputRef.current.value = '';
+                  }}
                   className="px-2.5 py-1 rounded border border-[var(--tl-border)] text-xs text-[var(--tl-critical)] hover:bg-[var(--tl-critical-soft)] inline-flex items-center gap-1"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
@@ -439,6 +442,7 @@ export function UniversalScannerPage({
             onClick={() => {
               setContent('');
               setFile(null);
+              if (fileInputRef.current) fileInputRef.current.value = '';
               setErrorMsg(null);
               setGeminiMissing(false);
             }}

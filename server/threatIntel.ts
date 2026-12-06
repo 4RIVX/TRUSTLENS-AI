@@ -1,4 +1,19 @@
 import type { ExternalIntelligenceResult, ProviderHealthStatus } from '../src/types/trustlens';
+import { isSafePublicHostname } from './dnsInspector.ts';
+
+const INTEL_FETCH_TIMEOUT_MS = 8000;
+
+export function isPublicIntelTargetUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl.startsWith('http') ? rawUrl : `https://${rawUrl}`);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return false;
+    }
+    return isSafePublicHostname(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
 
 export function getProviderHealth(): ProviderHealthStatus {
   return {
@@ -34,7 +49,10 @@ async function checkGoogleWebRisk(url: string): Promise<ExternalIntelligenceResu
     endpoint.searchParams.append('threatTypes', 'SOCIAL_ENGINEERING');
     endpoint.searchParams.append('threatTypes', 'UNWANTED_SOFTWARE');
 
-    const res = await fetch(endpoint.toString(), { method: 'GET' });
+    const res = await fetch(endpoint.toString(), {
+      method: 'GET',
+      signal: AbortSignal.timeout(INTEL_FETCH_TIMEOUT_MS),
+    });
     if (!res.ok) {
       return {
         provider: 'Google Web Risk',
@@ -93,6 +111,7 @@ async function checkUrlScan(url: string): Promise<ExternalIntelligenceResult> {
         url,
         visibility: 'private',
       }),
+      signal: AbortSignal.timeout(INTEL_FETCH_TIMEOUT_MS),
     });
     if (!res.ok) {
       return {
@@ -151,6 +170,7 @@ async function checkPhishTank(url: string): Promise<ExternalIntelligenceResult> 
         'User-Agent': 'trustlens-ai/1.0',
       },
       body: body.toString(),
+      signal: AbortSignal.timeout(INTEL_FETCH_TIMEOUT_MS),
     });
     if (!res.ok) {
       return {
@@ -210,6 +230,7 @@ async function checkVirusTotal(url: string): Promise<ExternalIntelligenceResult>
       headers: {
         'x-apikey': key,
       },
+      signal: AbortSignal.timeout(INTEL_FETCH_TIMEOUT_MS),
     });
     if (res.status === 404) {
       return {
@@ -316,6 +337,34 @@ export async function queryExternalThreatIntel(
   }
 
   const targetUrl = urls[0].startsWith('http') ? urls[0] : `https://${urls[0]}`;
+  if (!isPublicIntelTargetUrl(targetUrl)) {
+    return [
+      {
+        provider: 'Google Web Risk',
+        status: health.providers.googleWebRisk ? 'error' : 'unconfigured',
+        available: health.providers.googleWebRisk,
+        detail: 'Skipped external lookup for private, local, or non-HTTP(S) URL.',
+      },
+      {
+        provider: 'URLScan.io',
+        status: health.providers.urlscan ? 'error' : 'unconfigured',
+        available: health.providers.urlscan,
+        detail: 'Skipped external lookup for private, local, or non-HTTP(S) URL.',
+      },
+      {
+        provider: 'PhishTank',
+        status: health.providers.phishtank ? 'error' : 'unconfigured',
+        available: health.providers.phishtank,
+        detail: 'Skipped external lookup for private, local, or non-HTTP(S) URL.',
+      },
+      {
+        provider: 'VirusTotal',
+        status: health.providers.virustotal ? 'error' : 'unconfigured',
+        available: health.providers.virustotal,
+        detail: 'Skipped external lookup for private, local, or non-HTTP(S) URL.',
+      },
+    ];
+  }
 
   if (!userConsented) {
     return [
